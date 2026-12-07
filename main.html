@@ -44,6 +44,15 @@ dialog::backdrop{background:rgba(0,0,0,.4)}
 .dinfo{flex:1;min-width:0}
 .dinfo b,.dinfo small{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .dinfo small{color:var(--mute)}
+.dgrp{border-bottom:1px solid var(--line)}
+.dgrp>summary{list-style:none;cursor:pointer;display:flex;align-items:center;gap:8px;padding:10px 0}
+.dgrp>summary::-webkit-details-marker{display:none}
+.dgrp>summary::before{content:'\25B8';color:var(--mute);width:1em;flex:none}
+.dgrp[open]>summary::before{content:'\25BE'}
+.dgrp>summary .dinfo b{font-weight:600}
+.dgrp .drow{padding-left:1.4em}
+.dgrp .drow:last-child{border-bottom:0}
+.dh button+button{margin-left:6px}
 .search{flex:1;display:flex;align-items:center;gap:4px;min-width:0}
 .search input{flex:0 1 260px;width:auto;min-width:80px;padding:4px 9px}
 .fs{display:flex;gap:2px}
@@ -122,7 +131,7 @@ iframe{display:block;border:0;width:100%;min-height:100%;background:transparent}
   <section id="right"><iframe id="pv" sandbox="allow-same-origin" title="Card preview"></iframe></section>
 </main>
 <dialog id="dlg">
-  <div class="dh"><b>Drafts</b><button id="dclose">Close</button></div>
+  <div class="dh"><b>Drafts</b><button id="dfold" title="Collapse / expand all cards">Fold</button><button id="dclose">Close</button></div>
   <div id="dlist"></div>
 </dialog>
 <div id="drop">Drop PNG card to open</div>
@@ -178,7 +187,7 @@ function normalize(o){
   if(o.spec&&o.data)return o;
   return{spec:'chara_card_v2',spec_version:'2.0',data:{...o}}; // V1 flat card
 }
-let dirty=false,pending=false,isNew=false,pngBuf=null,imgId='';
+let dirty=false,pending=false,isNew=false,pngBuf=null,imgId='',grp='';
 const FT=[{description:'PNG character card',accept:{'image/png':['.png']}}];
 
 /* Drafts live in this browser (IndexedDB): 'drafts' = one record per save, never overwritten;
@@ -198,6 +207,7 @@ const allDrafts=async()=>((await run('drafts','readonly',t=>t.objectStore('draft
 
 const pad=n=>String(n).padStart(2,'0');
 const stamp=t=>{const d=new Date(t);return d.getFullYear()+'-'+pad(d.getMonth()+1)+'-'+pad(d.getDate())+'_'+pad(d.getHours())+'-'+pad(d.getMinutes())+'-'+pad(d.getSeconds())};
+const groupKey=d=>d.grp||(d.isNew?'n'+d.imgId:d.file);   // drafts of one card file share a group (older drafts: derived)
 const dTitle=d=>(d.name||d.file.replace(/\.png$/i,''))+'_'+stamp(d.id);
 
 const setDirty=v=>{dirty=v};
@@ -211,14 +221,14 @@ async function load(file){
     toast('Loaded '+file.name);
   }catch(e){toast(e.message)}
 }
-async function ingest(buf,name,id,saved,fresh){
+async function ingest(buf,name,id,saved,fresh,g){
   const chunks=parsePng(buf);let v2=null,v3=null;
   for(const c of chunks){const t=textOf(c);if(!t)continue;
     if(t[0]==='chara')v2=JSON.parse(b64d(t[1]));
     if(t[0]==='ccv3')v3=JSON.parse(b64d(t[1]));}
   const base=v3||v2;
   if(!base&&!saved)throw Error('No character data found in this PNG');
-  foldG=[];png=chunks;pngBuf=buf;imgId=id;card=saved||normalize(base);hadV3=!!v3;fname=name;isNew=!!fresh;
+  foldG=[];png=chunks;pngBuf=buf;imgId=id;card=saved||normalize(base);hadV3=!!v3;fname=name;isNew=!!fresh;grp=g||(fresh?'n'+id:name);
   const d=card.data;
   d.alternate_greetings=d.alternate_greetings||[];
   d.first_mes=d.first_mes||'';
@@ -281,7 +291,7 @@ async function importLore(file){
 /* ---------- Drafts ---------- */
 async function saveDraft(auto){           // always a NEW record, named card_YYYY-MM-DD_HH-MM-SS
   if(!card)return;
-  const rec={id:Date.now(),imgId,isNew,file:fname,name:card.data.name||'',json:JSON.stringify(card)};
+  const rec={id:Date.now(),imgId,grp,isNew,file:fname,name:card.data.name||'',json:JSON.stringify(card)};
   pending=false;
   const ok=await run(['drafts','imgs'],'readwrite',t=>{
     t.objectStore('imgs').put({id:imgId,buf:pngBuf});
@@ -294,7 +304,7 @@ async function loadDraft(d,auto){
   const im=await run('imgs','readonly',t=>t.objectStore('imgs').get(d.imgId));
   if(!im||!im.buf){toast('The image for this draft is missing');return}
   try{
-    await ingest(im.buf,d.file,d.imgId,JSON.parse(d.json),d.isNew);
+    await ingest(im.buf,d.file,d.imgId,JSON.parse(d.json),d.isNew,groupKey(d));
     setDirty(true);$('#dlg').open&&$('#dlg').close();
     toast((auto?'Restored latest draft ':'Loaded draft ')+dTitle(d));
   }catch(e){toast(e.message)}
@@ -306,16 +316,29 @@ async function delDraft(d){
     await run('imgs','readwrite',t=>t.objectStore('imgs').delete(d.imgId));
   openDrafts();
 }
+const foldDr=new Map();                    // group key -> open? (remembered while the page is open)
 async function openDrafts(){
-  const box=$('#dlist'),list=await allDrafts();box.innerHTML='';
+  const box=$('#dlist'),keep=box.scrollTop,list=await allDrafts();box.innerHTML='';
   if(!list.length)box.append(el('div',{className:'empty'},'No drafts yet. Click Save draft, or edit a card and one is saved every 5 minutes.'));
-  list.forEach(d=>box.append(el('div',{className:'drow'},
-    el('div',{className:'dinfo'},el('b',{title:dTitle(d)},dTitle(d)),el('small',{},d.file)),
-    el('button',{textContent:'Load',onclick:()=>loadDraft(d)}),
-    el('button',{className:'rm',textContent:'Delete',onclick:()=>delDraft(d)}))));
+  const groups=new Map();                  // list is newest first, so groups end up ordered by latest activity
+  list.forEach(d=>{const k=groupKey(d);if(!groups.has(k))groups.set(k,[]);groups.get(k).push(d)});
+  groups.forEach((ds,k)=>{
+    const last=ds[0],title=last.isNew?'New card: '+(last.name||'untitled'):last.file;
+    const open=foldDr.has(k)?foldDr.get(k):(card&&k===grp);        // the card being edited starts open, the rest closed
+    const det=el('details',{className:'dgrp',open});
+    det.ontoggle=()=>foldDr.set(k,det.open);
+    det.dataset.k=k;
+    det.append(el('summary',{},el('div',{className:'dinfo'},el('b',{title},title),
+      el('small',{},ds.length+(ds.length===1?' draft':' drafts')+' \u00B7 latest '+stamp(last.id)))));
+    ds.forEach(d=>det.append(el('div',{className:'drow'},
+      el('div',{className:'dinfo'},el('b',{title:dTitle(d)},dTitle(d)),el('small',{},d.file)),
+      el('button',{textContent:'Load',onclick:()=>loadDraft(d)}),
+      el('button',{className:'rm',textContent:'Delete',onclick:()=>delDraft(d)}))));
+    box.append(det);
+  });
   if(!$('#dlg').open)$('#dlg').showModal();
+  box.scrollTop=keep;
 }
-
 /* ---------- Export ---------- */
 function makePng(){
   const mk=(spec,ver)=>JSON.stringify({...card,spec,spec_version:ver},(k,v)=>k==='character_book'&&!v?undefined:v);
@@ -415,6 +438,7 @@ function renderGreetings(){
   box.querySelectorAll('textarea').forEach(grow);syncNav();
 }
 
+const SEC_LOGIC=[[0,'Any of them (AND ANY)'],[3,'All of them (AND ALL)'],[2,'None of them (NOT ANY)'],[1,'Not all of them (NOT ALL)']];   // SillyTavern selectiveLogic values
 function entryDefaults(){return{keys:[],secondary_keys:[],comment:'',name:'',content:'',enabled:true,constant:false,selective:false,
   case_sensitive:false,insertion_order:100,priority:10,position:'before_char',extensions:{}}}
 function moveE(i,j){
@@ -450,12 +474,18 @@ function renderLore(){
     const ct=el('textarea',{value:e.content||''});ct.oninput=()=>{e.content=ct.value;grow(ct)};
     const pos=el('select',{},...['before_char','after_char'].map(v=>el('option',{value:v,textContent:v.replace('_',' '),selected:e.position===v})));
     pos.onchange=()=>e.position=pos.value;
+    e.extensions=e.extensions||{};
+    const lg=el('select',{title:'How the secondary keys must match once a primary key has matched. Only used when Selective is on.',disabled:!e.selective},
+      ...SEC_LOGIC.map(([v,t])=>el('option',{value:v,textContent:t,selected:(+e.extensions.selectiveLogic||0)===v})));
+    lg.onchange=()=>e.extensions.selectiveLogic=+lg.value;
+    const sel=chk('selective','Selective');
+    sel.firstChild.addEventListener('change',()=>lg.disabled=!e.selective);
     const item=el('div',{className:'item'},
       el('div',{className:'top'},title,...arrows(i,book.entries.length,moveE),posBox(i,book.entries.length,moveE),rm),
       el('div',{className:'grid'},lbl('Name / comment',inp('comment')),lbl('Keys (comma separated)',inp('keys','text',true))),
-      lbl('Secondary keys (comma separated)',inp('secondary_keys','text',true)),
+      el('div',{className:'grid',style:'margin-bottom:0'},lbl('Secondary keys (comma separated)',inp('secondary_keys','text',true)),lbl('Secondary keys must match',lg)),
       el('div',{style:'margin-top:8px'},lbl('Content',ct)),
-      el('div',{className:'checks'},chk('enabled','Enabled'),chk('constant','Constant'),chk('selective','Selective'),chk('case_sensitive','Case sensitive')),
+      el('div',{className:'checks'},chk('enabled','Enabled'),chk('constant','Constant'),sel,chk('case_sensitive','Case sensitive')),
       el('div',{className:'grid3'},lbl('Insertion order',inp('insertion_order','number')),lbl('Priority',inp('priority','number')),lbl('Position',pos)),
       el('div',{className:'grid3'},ext('sticky','Sticky (turns)'),ext('cooldown','Cooldown (turns)'),ext('delay','Delay (turns)')));
     foldable(item,foldE.has(e),f=>f?foldE.add(e):foldE.delete(e));box.append(item);
@@ -564,6 +594,7 @@ $('#file').onchange=e=>{if(e.target.files[0])load(e.target.files[0]);e.target.va
 $('#save').onclick=()=>saveDraft();
 $('#drafts').onclick=openDrafts;
 $('#dclose').onclick=()=>$('#dlg').close();
+$('#dfold').onclick=()=>{const g=[...document.querySelectorAll('#dlist .dgrp')],open=g.some(x=>x.open);g.forEach(x=>x.open=!open)};
 $('#dlg').addEventListener('click',e=>{if(e.target===e.currentTarget)e.currentTarget.close()});
 $('#export').onclick=exportCard;
 addEventListener('keydown',e=>{if((e.ctrlKey||e.metaKey)&&e.key==='s'){e.preventDefault();saveDraft()}});
